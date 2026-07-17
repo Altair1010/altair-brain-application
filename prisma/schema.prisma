@@ -1,0 +1,255 @@
+// prisma/schema.prisma
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  // Prisma 7: connection URL không còn ở schema. Runtime dùng driver adapter
+  // (@prisma/adapter-pg) truyền vào PrismaClient; CLI migrate đọc prisma.config.ts.
+}
+
+/// Đơn vị nội dung DUY NHẤT. type ∈ ITEM_TYPES (lib/constants.ts), enforce bằng CHECK constraint.
+/// tsv (tsvector) thêm bằng migration SQL — Prisma coi là Unsupported, không map.
+model Item {
+  id        String    @id @default(cuid())
+  userId    String    @db.Uuid // = auth.users.id — RLS lọc userId = auth.uid()
+  type      String    @default("NOTE") // NOTE | TASK | EVENT | LINK
+  status    String    @default("INBOX") // INBOX | FILED | ARCHIVED
+
+  title     String    @default("")
+  content   String    @default("") // Tiptap JSON (stringified)
+  plainText String    @default("") // bản phẳng dùng cho FTS
+
+  // TASK
+  taskStatus String?  // TODO | DOING | DONE
+  priority   String   @default("NONE") // NONE | LOW | MEDIUM | HIGH
+  dueAt      DateTime?
+
+  // EVENT / TASK đã xếp lịch
+  startAt   DateTime?
+  endAt     DateTime?
+  allDay    Boolean   @default(false)
+
+  // LINK
+  url          String?
+  previewTitle String?
+  previewImage String?
+
+  pinned    Boolean   @default(false)
+  favorite  Boolean   @default(false)
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  versions    ItemVersion[]
+  attachments Attachment[]
+  suggestions AiSuggestion[]
+  spaces      ItemSpace[]
+  tags        ItemTag[]
+  linksOut    ItemLink[]     @relation("LinkSource")
+  linksIn     ItemLink[]     @relation("LinkTarget")
+
+  // tsv Unsupported("tsvector")? — thêm cột + GIN index bằng migration SQL
+
+  @@index([userId, type, status, deletedAt])
+  @@index([userId, dueAt])
+  @@index([userId, startAt])
+  @@index([userId, updatedAt])
+  @@index([userId, pinned])
+}
+
+model Space {
+  id        String      @id @default(cuid())
+  userId    String      @db.Uuid
+  name      String
+  icon      String      @default("folder")
+  color     String      @default("#8A7BE0")
+  sortOrder Int         @default(0)
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+  deletedAt DateTime?
+
+  items     ItemSpace[]
+
+  @@unique([userId, name]) // unique theo user, không toàn cục
+}
+
+model ItemSpace {
+  id      String @id @default(cuid())
+  userId  String @db.Uuid
+  itemId  String
+  spaceId String
+
+  item  Item  @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  space Space @relation(fields: [spaceId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@unique([itemId, spaceId])
+  @@index([spaceId])
+}
+
+model Tag {
+  id        String   @id @default(cuid())
+  userId    String   @db.Uuid
+  name      String   // đã normalize
+  createdAt DateTime @default(now())
+
+  items ItemTag[]
+
+  @@unique([userId, name]) // unique theo user
+}
+
+model ItemTag {
+  id     String @id @default(cuid())
+  userId String @db.Uuid
+  itemId String
+  tagId  String
+
+  item Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  tag  Tag  @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@unique([itemId, tagId])
+  @@index([tagId])
+}
+
+model ItemLink {
+  id       String @id @default(cuid())
+  userId   String @db.Uuid
+  sourceId String
+  targetId String
+
+  source String @default("MANUAL")   // MANUAL | AI_SUGGESTED
+  status String @default("ACCEPTED") // PENDING | ACCEPTED | REJECTED
+  reason String? // vì sao nối (AI điền, user có thể sửa)
+
+  aiRunId String?
+  aiRun   PromptRun? @relation(fields: [aiRunId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+
+  itemSource Item @relation("LinkSource", fields: [sourceId], references: [id], onDelete: Cascade)
+  itemTarget Item @relation("LinkTarget", fields: [targetId], references: [id], onDelete: Cascade)
+
+  @@unique([sourceId, targetId])
+  @@index([targetId])
+}
+
+/// Lịch sử "vì sao". reason KHÔNG có default — bắt buộc truyền.
+model ItemVersion {
+  id     String @id @default(cuid())
+  userId String @db.Uuid
+  itemId String
+
+  title      String
+  content    String
+  type       String
+  reason     String // NOT NULL — enforce ở DB + TypeScript
+  authorKind String // USER | AI_APPLIED | SYSTEM
+
+  aiRunId String?
+  aiRun   PromptRun? @relation(fields: [aiRunId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+
+  item Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@index([itemId, createdAt])
+}
+
+model Attachment {
+  id     String @id @default(cuid())
+  userId String @db.Uuid
+  itemId String
+
+  kind       String // IMAGE | FILE
+  mime       String
+  bytes      Int
+  sha256     String
+  filename   String // tên gốc, chỉ để hiển thị
+  storageKey String // key trong Supabase Storage: <userId>/<sha256>
+
+  createdAt DateTime @default(now())
+
+  item Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@unique([itemId, sha256]) // 1 file per item; storage dedup at path <userId>/<sha256>
+  @@index([itemId])
+  @@index([userId, sha256]) // gc:uploads lookup
+}
+
+/// Output AI. KHÔNG BAO GIỜ ghi thẳng vào Item.
+model AiSuggestion {
+  id     String @id @default(cuid())
+  userId String @db.Uuid
+  itemId String
+
+  action  String // SUMMARIZE | SUGGEST_TAGS | SUGGEST_LINKS | SUGGEST_SPACE
+  payload String // JSON đã validate bằng Zod
+  status  String @default("PENDING") // PENDING | ACCEPTED | EDITED | REJECTED
+
+  aiRunId String
+  aiRun   PromptRun @relation(fields: [aiRunId], references: [id], onDelete: Cascade)
+
+  decidedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  item Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@index([itemId, status])
+  @@index([status])
+}
+
+/// Truy vết mọi lần gọi LLM.
+model PromptRun {
+  id     String @id @default(cuid())
+  userId String @db.Uuid
+  action String
+
+  model        String // lấy từ Setting.aiModel — KHÔNG hardcode
+  temperature  Float
+  systemPrompt String
+  userPrompt   String
+  rawOutput    String?
+
+  outputValid  Boolean @default(false)
+  repaired     Boolean @default(false)
+  errorMessage String?
+
+  inputTokens  Int @default(0)
+  outputTokens Int @default(0)
+  latencyMs    Int @default(0)
+
+  createdAt DateTime @default(now())
+
+  suggestions AiSuggestion[]
+  versions    ItemVersion[]
+  links       ItemLink[]
+
+  @@index([userId, createdAt]) // đếm daily cap theo user trong 24h
+  @@index([action, outputValid])
+}
+
+/// Một dòng / user (@@unique([userId])). Seed tạo khi user đăng ký lần đầu.
+model Setting {
+  id     String @id @default(cuid())
+  userId String @db.Uuid
+
+  aiMode      String  @default("ON_DEMAND") // OFF | ON_DEMAND | PROACTIVE(chặn)
+  aiModel     String  @default("")          // user nhập ở Settings — KHÔNG hardcode
+  aiDailyCap  Int     @default(100)
+  hasApiKey   Boolean @default(false)       // key thật ở Supabase Secrets, đây chỉ là cờ hiển thị
+  apiKey      String? @db.Text
+
+  theme          String  @default("DARK") // DARK | LIGHT
+  showResurface  Boolean @default(false)  // "Nhắc lại" — tắt mặc định
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId])
+}
